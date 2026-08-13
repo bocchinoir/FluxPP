@@ -1,0 +1,23 @@
+# Build & Output Directories
+out/
+build/
+bin/
+obj/
+.vs/
+
+# Visual Studio / IDE Files
+*.user
+*.suo
+*.sln.docstates
+
+# Binary & Executable Outputs
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+*.ilk
+
+# Temporary Files
+*.log
+*.tmp
