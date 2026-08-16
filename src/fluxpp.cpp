@@ -66,6 +66,9 @@ namespace fluxpp {
         std::unique_ptr<asio::steady_timer> heartbeat_timer;
         int heartbeat_interval_ms = 41250;
 
+        std::vector<MessageCallback> message_callbacks;
+        std::vector<ReadyCallback> ready_callbacks;
+
         // LiveKit Objects
         std::unique_ptr<VoiceDelegate> delegate;
         std::shared_ptr<livekit::Room> room;
@@ -180,9 +183,6 @@ namespace fluxpp {
             );
         }
 
-        std::vector<MessageCallback> message_callbacks;
-        std::vector<ReadyCallback> ready_callbacks;
-
         void OnGatewayMessage(const std::string& message_str) {
             try {
                 auto json_event = nlohmann::json::parse(message_str);
@@ -294,11 +294,16 @@ namespace fluxpp {
         impl_->ready_callbacks.push_back(cb);
     }
 
-    FluxppClient::FluxppClient(const std::string& bot_token) : impl_(new Impl(bot_token)) {}
 
-    FluxppClient::~FluxppClient() {
-        delete impl_;
+    FluxppClient::FluxppClient(const std::string& bot_token)
+        : impl_(std::make_unique<Impl>(bot_token)) {
     }
+
+    // Must be defined here where Impl is complete
+    FluxppClient::~FluxppClient() = default;
+
+    FluxppClient::FluxppClient(FluxppClient&&) noexcept = default;
+    FluxppClient& FluxppClient::operator=(FluxppClient&&) noexcept = default;
 
     void FluxppClient::Run() {
         std::cout << "[FluxPP Gateway] Connecting to " << impl_->gateway_host << "...\n";

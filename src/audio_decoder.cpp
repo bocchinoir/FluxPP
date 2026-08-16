@@ -9,7 +9,7 @@ extern "C" {
 #include <libavutil/opt.h>
 }
 
-namespace fluxer {
+namespace fluxpp {
 
     class AudioDecoder::Impl {
     public:
@@ -154,4 +154,4 @@ namespace fluxer {
         pimpl_->sample_fifo.clear();
     }
 
-} // namespace fluxer
+} // namespace fluxpp

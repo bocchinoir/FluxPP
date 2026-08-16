@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <memory>
 
-namespace fluxer {
+namespace fluxpp {
 
     class AudioDecoder {
     public:
@@ -24,4 +24,4 @@ namespace fluxer {
         std::unique_ptr<Impl> pimpl_;
     };
 
-} // namespace fluxer
+} // namespace fluxpp
