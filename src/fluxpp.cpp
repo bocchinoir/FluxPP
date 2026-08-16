@@ -1,4 +1,4 @@
-﻿#include "fluxer.h"
+﻿#include "fluxpp.h"
 #include "audio_decoder.h"
 
 #include <iostream>
@@ -34,21 +34,21 @@ namespace beast = boost::beast;
 namespace websocket = beast::websocket;
 using tcp = asio::ip::tcp;
 
-namespace fluxer {
+namespace fluxpp {
 
     class VoiceDelegate : public livekit::RoomDelegate {
     public:
         void onConnectionStateChanged(livekit::Room& room, const livekit::ConnectionStateChangedEvent& event) override {
             if (event.state == livekit::ConnectionState::Connected) {
-                std::cout << "[Fluxer Voice] WebRTC Connection ESTABLISHED!\n";
+                std::cout << "[FluxPP Voice] WebRTC Connection ESTABLISHED!\n";
             }
             else if (event.state == livekit::ConnectionState::Disconnected) {
-                std::cout << "[Fluxer Voice] WebRTC Disconnected.\n";
+                std::cout << "[FluxPP Voice] WebRTC Disconnected.\n";
             }
         }
     };
 
-    struct FluxerClient::Impl {
+    struct FluxppClient::Impl {
         std::string token;
         std::string gateway_host = "gateway.fluxer.app";
 
@@ -151,7 +151,7 @@ namespace fluxer {
                 asio::buffer(write_queue.front()),
                 [this](beast::error_code ec, std::size_t) {
                     if (ec) {
-                        std::cerr << "[Fluxer Gateway] Write error: " << ec.message() << "\n";
+                        std::cerr << "[FluxPP Gateway] Write error: " << ec.message() << "\n";
                         return;
                     }
                     write_queue.pop();
@@ -166,7 +166,7 @@ namespace fluxer {
                 [this](beast::error_code ec, std::size_t) {
                     if (ec) {
                         if (ec != websocket::error::closed) {
-                            std::cerr << "[Fluxer Gateway] Read error: " << ec.message() << "\n";
+                            std::cerr << "[FluxPP Gateway] Read error: " << ec.message() << "\n";
                         }
                         return;
                     }
@@ -193,12 +193,9 @@ namespace fluxer {
 
                 std::string event_type = json_event["t"].get<std::string>();
 
-                // This line is crucial for debugging:
-                std::cout << "[Fluxer Gateway] Event Received: " << event_type << "\n";
+                std::cout << "[FluxPP Gateway] Event Received: " << event_type << "\n";
 
                 auto& d = json_event["d"];
-
-                // ... (READY, MESSAGE_CREATE, and VOICE_SERVER_UPDATE blocks follow)
 
                 if (event_type == "MESSAGE_CREATE") {
                     std::cout << "[Raw Message JSON] " << d.dump(4) << "\n";
@@ -236,11 +233,11 @@ namespace fluxer {
                 }
                 // 3. Internal Voice Server Handling
                 else if (event_type == "VOICE_SERVER_UPDATE") {
-                    std::cout << "[Fluxer Voice] Processing VOICE_SERVER_UPDATE...\n";
+                    std::cout << "[FluxPP Voice] Processing VOICE_SERVER_UPDATE...\n";
 
                     if (!d.contains("endpoint") || d["endpoint"].is_null() ||
                         !d.contains("token") || d["token"].is_null()) {
-                        std::cerr << "[Fluxer Voice] Missing endpoint or token in payload.\n";
+                        std::cerr << "[FluxPP Voice] Missing endpoint or token in payload.\n";
                         return;
                     }
 
@@ -259,7 +256,7 @@ namespace fluxer {
                     // Run connection asynchronously using the persistent 'room' object
                     std::thread([this, url, voice_token, options]() {
                         try {
-                            std::cout << "[Fluxer Voice] Connecting LiveKit Room to SFU...\n";
+                            std::cout << "[FluxPP Voice] Connecting LiveKit Room to SFU...\n";
                             room->connect(url, voice_token, options);
 
                             // Poll to verify internal state transition
@@ -270,41 +267,41 @@ namespace fluxer {
                             }
 
                             if (room->connectionState() == livekit::ConnectionState::Connected) {
-                                std::cout << "[Fluxer Voice] LiveKit Room connected successfully!\n";
+                                std::cout << "[FluxPP Voice] LiveKit Room connected successfully!\n";
                             }
                             else {
-                                std::cerr << "[Fluxer Voice] ERROR: LiveKit Room connection timed out internally.\n";
+                                std::cerr << "[FluxPP Voice] ERROR: LiveKit Room connection timed out internally.\n";
                             }
                         }
                         catch (const std::exception& e) {
-                            std::cerr << "[Fluxer Voice] LiveKit connect exception: " << e.what() << "\n";
+                            std::cerr << "[FluxPP Voice] LiveKit connect exception: " << e.what() << "\n";
                         }
                         }).detach();
                 }
             }
             catch (const std::exception& e) {
-                std::cerr << "[Fluxer Gateway] Event parse exception: " << e.what() << "\n";
+                std::cerr << "[FluxPP Gateway] Event parse exception: " << e.what() << "\n";
             }
         }
     };
 
     // Public Event Registration Implementations
-    void FluxerClient::OnMessageCreate(MessageCallback cb) {
+    void FluxppClient::OnMessageCreate(MessageCallback cb) {
         impl_->message_callbacks.push_back(cb);
     }
 
-    void FluxerClient::OnReady(ReadyCallback cb) {
+    void FluxppClient::OnReady(ReadyCallback cb) {
         impl_->ready_callbacks.push_back(cb);
     }
 
-    FluxerClient::FluxerClient(const std::string& bot_token) : impl_(new Impl(bot_token)) {}
+    FluxppClient::FluxppClient(const std::string& bot_token) : impl_(new Impl(bot_token)) {}
 
-    FluxerClient::~FluxerClient() {
+    FluxppClient::~FluxppClient() {
         delete impl_;
     }
 
-    void FluxerClient::Run() {
-        std::cout << "[Fluxer Gateway] Connecting to " << impl_->gateway_host << "...\n";
+    void FluxppClient::Run() {
+        std::cout << "[FluxPP Gateway] Connecting to " << impl_->gateway_host << "...\n";
 
         try {
             tcp::resolver resolver(impl_->ioc);
@@ -317,7 +314,7 @@ namespace fluxer {
             impl_->ws->next_layer().handshake(asio::ssl::stream_base::client);
 
             impl_->ws->handshake(impl_->gateway_host, "/?v=1&encoding=json");
-            std::cout << "[Fluxer Gateway] Connected and encrypted.\n";
+            std::cout << "[FluxPP Gateway] Connected and encrypted.\n";
 
             // Read Hello / initial payload
             beast::flat_buffer buffer;
@@ -328,7 +325,7 @@ namespace fluxer {
             if (hello_json.contains("d") && hello_json["d"].contains("heartbeat_interval")) {
                 int interval = hello_json["d"]["heartbeat_interval"].get<int>();
                 impl_->StartHeartbeat(interval);
-                std::cout << "[Fluxer Gateway] Automated heartbeat active (" << interval << "ms)\n";
+                std::cout << "[FluxPP Gateway] Automated heartbeat active (" << interval << "ms)\n";
             }
             else {
                 // Default 40s heartbeat fallback
@@ -340,7 +337,7 @@ namespace fluxer {
                 {"op", 2},
                 {"d", {
                     {"token", impl_->token},
-                    {"properties", {{"os", "windows"}, {"browser", "fluxer-cpp"}, {"device", "fluxer-cpp"}}}
+                    {"properties", {{"os", "windows"}, {"browser", "fluxpp"}, {"device", "fluxpp"}}}
                 }}
             };
 
@@ -353,13 +350,13 @@ namespace fluxer {
             impl_->ioc.run();
         }
         catch (const std::exception& e) {
-            std::cerr << "[Fluxer Gateway] Connection failed: " << e.what() << "\n";
+            std::cerr << "[FluxPP Gateway] Connection failed: " << e.what() << "\n";
         }
     }
 
-    std::string FluxerClient::HttpsRequest(const std::string& method, const std::string& target, const std::string& payload) {
+    std::string FluxppClient::HttpsRequest(const std::string& method, const std::string& target, const std::string& payload) {
         try {
-            std::string host = "api.fluxer.app"; // Update if Swagger shows a different base URL
+            std::string host = "api.fluxer.app";
             std::string port = "443";
 
             // Setup a temporary I/O context and SSL stream for the REST request
@@ -383,8 +380,8 @@ namespace fluxer {
 
             http::request<http::string_body> req{ http_method, target, 11 };
             req.set(http::field::host, host);
-            req.set(http::field::user_agent, "FluxerCpp (1.0)");
-            req.set(http::field::authorization, "Bot " + impl_->token); // Critical Authorization header
+            req.set(http::field::user_agent, "FluxPP (1.0)");
+            req.set(http::field::authorization, "Bot " + impl_->token);
 
             if (!payload.empty()) {
                 req.set(http::field::content_type, "application/json");
@@ -408,12 +405,12 @@ namespace fluxer {
             return res.body();
         }
         catch (const std::exception& e) {
-            std::cerr << "[Fluxer REST] Request failed: " << e.what() << "\n";
+            std::cerr << "[FluxPP REST] Request failed: " << e.what() << "\n";
             return "";
         }
     }
 
-    bool FluxerClient::CreateMessage(const std::string& channel_id, const std::string& content) {
+    bool FluxppClient::CreateMessage(const std::string& channel_id, const std::string& content) {
         nlohmann::json payload = {
             {"content", content}
         };
@@ -440,7 +437,7 @@ namespace fluxer {
                     auto json_retry = nlohmann::json::parse(response);
                     return json_retry.contains("id");
                 }
-                std::cerr << "[Fluxer REST] CreateMessage failed: " << response << "\n";
+                std::cerr << "[FluxPP REST] CreateMessage failed: " << response << "\n";
                 return false;
             }
         }
@@ -449,9 +446,9 @@ namespace fluxer {
         }
     }
 
-    void FluxerClient::JoinVoiceChannel(const std::string& guild_id, const std::string& channel_id) {
+    void FluxppClient::JoinVoiceChannel(const std::string& guild_id, const std::string& channel_id) {
         if (guild_id.empty() || channel_id.empty()) {
-            std::cerr << "[Fluxer Gateway] Cannot join VC: empty Guild or Channel ID.\n";
+            std::cerr << "[FluxPP Gateway] Cannot join VC: empty Guild or Channel ID.\n";
             return;
         }
 
@@ -466,54 +463,53 @@ namespace fluxer {
         };
 
         std::string payload = voice_state.dump();
-        std::cout << "[Fluxer Gateway] Sent Voice State Update (OP 4) for Channel: " << channel_id << "\n";
+        std::cout << "[FluxPP Gateway] Sent Voice State Update (OP 4) for Channel: " << channel_id << "\n";
         impl_->PostGatewayMessage(payload);
     }
 
-    bool FluxerClient::PublishAudioTrack(const std::string& track_name) {
+    bool FluxppClient::PublishAudioTrack(const std::string& track_name) {
         try {
             if (!impl_->room || impl_->room->connectionState() != livekit::ConnectionState::Connected) {
-                std::cerr << "[Fluxer Voice] Cannot publish audio: LiveKit Room is not connected.\n";
+                std::cerr << "[FluxPP Voice] Cannot publish audio: LiveKit Room is not connected.\n";
                 return false;
             }
 
             auto local_part = impl_->room->localParticipant().lock();
             if (!local_part) {
-                std::cerr << "[Fluxer Voice] Cannot publish audio: LocalParticipant handle unavailable.\n";
+                std::cerr << "[FluxPP Voice] Cannot publish audio: LocalParticipant handle unavailable.\n";
                 return false;
             }
 
-            std::cout << "[Fluxer Voice] Creating AudioSource (48kHz Mono)...\n";
+            std::cout << "[FluxPP Voice] Creating AudioSource (48kHz Mono)...\n";
             impl_->audio_source = std::make_shared<livekit::AudioSource>(48000, 1);
 
-            std::cout << "[Fluxer Voice] Creating LocalAudioTrack (" << track_name << ")...\n";
+            std::cout << "[FluxPP Voice] Creating LocalAudioTrack (" << track_name << ")...\n";
             impl_->audio_track = livekit::LocalAudioTrack::createLocalAudioTrack(track_name, impl_->audio_source);
 
             // Configure options to explicitly declare source as microphone
             livekit::TrackPublishOptions publish_options{};
             publish_options.source = livekit::TrackSource::SOURCE_MICROPHONE;
 
-            std::cout << "[Fluxer Voice] Publishing track to LiveKit SFU...\n";
+            std::cout << "[FluxPP Voice] Publishing track to LiveKit SFU...\n";
             local_part->publishTrack(impl_->audio_track, publish_options);
 
             impl_->is_audio_published = true;
-            std::cout << "[Fluxer Voice] Audio track successfully published to SFU!\n";
+            std::cout << "[FluxPP Voice] Audio track successfully published to SFU!\n";
             return true;
         }
         catch (const std::exception& e) {
-            std::cerr << "[Fluxer Voice] Exception inside PublishAudioTrack: " << e.what() << "\n";
+            std::cerr << "[FluxPP Voice] Exception inside PublishAudioTrack: " << e.what() << "\n";
             impl_->is_audio_published = false;
             return false;
         }
     }
 
-    void FluxerClient::SendPcmFrame(const std::vector<int16_t>& pcm_data, uint32_t sample_rate, uint32_t num_channels) {
+    void FluxppClient::SendPcmFrame(const std::vector<int16_t>& pcm_data, uint32_t sample_rate, uint32_t num_channels) {
         if (!impl_->is_audio_published || !impl_->audio_source || pcm_data.empty()) return;
 
         try {
             uint32_t samples_per_channel = static_cast<uint32_t>(pcm_data.size() / num_channels);
 
-            // Pass the vector reference directly
             livekit::AudioFrame frame(
                 pcm_data,
                 sample_rate,
@@ -524,15 +520,15 @@ namespace fluxer {
             impl_->audio_source->captureFrame(frame);
         }
         catch (const std::exception& e) {
-            std::cerr << "[Fluxer Voice] Exception in SendPcmFrame: " << e.what() << "\n";
+            std::cerr << "[FluxPP Voice] Exception in SendPcmFrame: " << e.what() << "\n";
         }
     }
 
-    bool FluxerClient::PlayAudioFile(const std::string& file_path) {
+    bool FluxppClient::PlayAudioFile(const std::string& file_path) {
         // 1. Ensure track is published and acknowledged before starting PCM decoder
         if (!impl_->is_audio_published) {
             if (!PublishAudioTrack("bot_microphone")) {
-                std::cerr << "[Fluxer Audio] Aborting playback: Audio track publication failed.\n";
+                std::cerr << "[FluxPP Audio] Aborting playback: Audio track publication failed.\n";
                 return false;
             }
         }
@@ -544,19 +540,19 @@ namespace fluxer {
             try {
                 AudioDecoder decoder;
                 if (!decoder.OpenFile(file_path)) {
-                    std::cerr << "[Fluxer Audio] Could not open file for decoding: " << file_path << "\n";
+                    std::cerr << "[FluxPP Audio] Could not open file for decoding: " << file_path << "\n";
                     std::cerr << "               Verify file exists at: bin/media/track.mp3\n";
                     impl_->is_playing = false;
                     return;
                 }
 
-                std::cout << "[Fluxer Audio] Streaming PCM audio from: " << file_path << "\n";
+                std::cout << "[FluxPP Audio] Streaming PCM audio from: " << file_path << "\n";
                 auto next_frame_time = std::chrono::steady_clock::now();
 
                 while (impl_->is_playing) {
                     std::vector<int16_t> pcm_frame = decoder.ReadNextPcmFrame();
                     if (pcm_frame.empty()) {
-                        std::cout << "[Fluxer Audio] Playback finished.\n";
+                        std::cout << "[FluxPP Audio] Playback finished.\n";
                         break;
                     }
 
@@ -567,7 +563,7 @@ namespace fluxer {
                 }
             }
             catch (const std::exception& e) {
-                std::cerr << "[Fluxer Audio] Playback thread exception: " << e.what() << "\n";
+                std::cerr << "[FluxPP Audio] Playback thread exception: " << e.what() << "\n";
             }
             impl_->is_playing = false;
             });
@@ -575,15 +571,15 @@ namespace fluxer {
         return true;
     }
 
-    void FluxerClient::StopAudio() {
+    void FluxppClient::StopAudio() {
         impl_->StopAudioPlayback();
     }
 
-    bool FluxerClient::IsVoiceConnected() const {
+    bool FluxppClient::IsVoiceConnected() const {
         return impl_ && impl_->room && impl_->room->connectionState() == livekit::ConnectionState::Connected;
     }
 
-    void FluxerClient::LeaveVoiceChannel(const std::string& guild_id) {
+    void FluxppClient::LeaveVoiceChannel(const std::string& guild_id) {
         // 1. Send OP 4 payload with channel_id set to nullptr (JSON null)
         nlohmann::json leave_payload = {
             {"op", 4},
@@ -606,11 +602,11 @@ namespace fluxer {
         }
 
         impl_->is_audio_published = false;
-        std::cout << "[Fluxer Voice] Successfully disconnected from voice channel.\n";
+        std::cout << "[FluxPP Voice] Successfully disconnected from voice channel.\n";
     }
 
-    void FluxerClient::Disconnect() {
-        std::cout << "[Fluxer] Shutting down client...\n";
+    void FluxppClient::Disconnect() {
+        std::cout << "[FluxPP] Shutting down client...\n";
 
         impl_->StopAudioPlayback();
 
@@ -632,4 +628,4 @@ namespace fluxer {
             });
     }
 
-} // namespace fluxer
+} // namespace fluxpp

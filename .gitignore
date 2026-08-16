@@ -21,3 +21,5 @@ obj/
 # Temporary Files
 *.log
 *.tmp
+third_party/
+media/

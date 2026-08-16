@@ -1,4 +1,4 @@
-#include <fluxer.h>
+#include "fluxpp.h"
 #include <iostream>
 #include <thread>
 #include <chrono>
@@ -7,22 +7,22 @@ const std::string DEFAULT_GUILD_ID = "GUILD_ID";
 const std::string DEFAULT_VOICE_CHANNEL_ID = "VC_ID";
 
 int main() {
-    std::cout << "--- Starting Fluxer Voice Bot ---\n";
+    std::cout << "--- Starting FluxPP Voice Bot ---\n";
 
-    fluxer::FluxerClient bot("BOT_TOKEN");
+    fluxpp::FluxppClient bot("BOT_TOKEN");
 
-    bot.OnReady([&bot](const fluxer::ReadyEvent& e) {
+    bot.OnReady([&bot](const fluxpp::ReadyEvent& e) {
         std::cout << "Bot online as " << e.bot_username << " (ID: " << e.bot_id << ")\n";
         });
 
-    bot.OnMessageCreate([&bot](const fluxer::Message& msg) {
+    bot.OnMessageCreate([&bot](const fluxpp::Message& msg) {
         if (msg.author_username == "bocchi_TEST") return;
 
         std::cout << "[" << msg.author_username << "]: " << msg.content << "\n";
         std::string guild_id = msg.guild_id.empty() ? DEFAULT_GUILD_ID : msg.guild_id;
 
         if (msg.content == "!ping") {
-            bot.CreateMessage(msg.channel_id, "Pong! The Fluxer C++ client is active.");
+            bot.CreateMessage(msg.channel_id, "Pong! The FluxPP C++ client is active.");
         }
         else if (msg.content == "!die") {
             std::cout << "[Bot] Received !die command. Shutting down...\n";
@@ -82,7 +82,7 @@ int main() {
             bot.LeaveVoiceChannel(guild_id);
         }
         });
-    
+
     // Background console thread for manual Enter key exit
     std::thread console_thread([&bot]() {
         std::cin.get();
@@ -97,5 +97,5 @@ int main() {
     bot.Run();
 
     std::cout << "[Main] Exiting main function cleanly.\n";
-    return 0; // Triggers ~FluxerClient() -> livekit::shutdown() runs cleanly
+    return 0; // Triggers ~FluxppClient() -> livekit::shutdown() runs cleanly
 }

@@ -1,29 +1,32 @@
-﻿#ifndef FLUXER_H
-#define FLUXER_H
+﻿#ifndef FLUXPP_H
+#define FLUXPP_H
 
 #include <string>
 #include <vector>
 #include <cstdint>
-
-#ifdef FLUXER_EXPORTS
-#define FLUXER_API __declspec(dllexport)
-#else
-#define FLUXER_API __declspec(dllimport)
-#endif
-
-#include "fluxer_events.h"
 #include <functional>
 
-namespace fluxer {
+#ifdef FLUXPP_EXPORTS
+#define FLUXPP_API __declspec(dllexport)
+#else
+#define FLUXPP_API __declspec(dllimport)
+#endif
 
-    class FLUXER_API FluxerClient {
+#include "fluxpp_events.h"
+
+namespace fluxpp {
+
+    class FLUXPP_API FluxppClient {
     public:
         using MessageCallback = std::function<void(const Message&)>;
         using ReadyCallback = std::function<void(const ReadyEvent&)>;
-        explicit FluxerClient(const std::string& bot_token);
-        ~FluxerClient();
+
+        explicit FluxppClient(const std::string& bot_token);
+        ~FluxppClient();
 
         void Run();
+        void Disconnect();
+
         void JoinVoiceChannel(const std::string& guild_id, const std::string& channel_id);
         void LeaveVoiceChannel(const std::string& guild_id);
 
@@ -46,14 +49,11 @@ namespace fluxer {
         // Specific API Helpers
         bool CreateMessage(const std::string& channel_id, const std::string& content);
 
-        // Add to public interface in include/fluxer.h
-        void Disconnect();
-
     private:
         struct Impl;
         Impl* impl_;
     };
 
-} // namespace fluxer
+} // namespace fluxpp
 
-#endif // FLUXER_H
+#endif // FLUXPP_H

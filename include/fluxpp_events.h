@@ -1,9 +1,9 @@
-#ifndef FLUXER_EVENTS_H
-#define FLUXER_EVENTS_H
+#ifndef FLUXPP_EVENTS_H
+#define FLUXPP_EVENTS_H
 
 #include <string>
 
-namespace fluxer {
+namespace fluxpp {
 
     struct Message {
         std::string id;
@@ -20,6 +20,6 @@ namespace fluxer {
         std::string bot_username;
     };
 
-} // namespace fluxer
+} // namespace fluxpp
 
-#endif // FLUXER_EVENTS_H
+#endif // FLUXPP_EVENTS_H
