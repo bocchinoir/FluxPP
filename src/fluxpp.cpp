@@ -8,6 +8,7 @@
 #include <chrono>
 #include <queue>
 #include <mutex>
+#include <optional>
 
 #include <nlohmann/json.hpp>
 
@@ -16,6 +17,7 @@
 #include <boost/beast/core.hpp>
 #include <boost/beast/websocket.hpp>
 #include <boost/beast/websocket/ssl.hpp>
+#include <boost/beast/http.hpp>
 
 // Official LiveKit Headers
 #include <livekit/livekit.h>
@@ -26,9 +28,7 @@
 #include <livekit/audio_source.h>
 #include <livekit/audio_frame.h>
 
-#include <boost/beast/http.hpp>
 namespace http = boost::beast::http;
-
 namespace asio = boost::asio;
 namespace beast = boost::beast;
 namespace websocket = beast::websocket;
@@ -38,7 +38,7 @@ namespace fluxpp {
 
     class VoiceDelegate : public livekit::RoomDelegate {
     public:
-        void onConnectionStateChanged(livekit::Room& room, const livekit::ConnectionStateChangedEvent& event) override {
+        void onConnectionStateChanged(livekit::Room& /*room*/, const livekit::ConnectionStateChangedEvent& event) override {
             if (event.state == livekit::ConnectionState::Connected) {
                 std::cout << "[FluxPP Voice] WebRTC Connection ESTABLISHED!\n";
             }
@@ -60,25 +60,33 @@ namespace fluxpp {
         beast::flat_buffer read_buf;
         std::queue<std::string> write_queue;
         bool is_writing = false;
-        std::thread io_thread;
 
-        // Heartbeat Timer
+        // Lifecycle & Reconnect Management
+        std::atomic<bool> should_terminate{ false };
+        std::atomic<int> last_sequence{ -1 };
+        std::string session_id;
+
+        // Step 3: Heartbeat ACK & Sequence Tracking
         std::unique_ptr<asio::steady_timer> heartbeat_timer;
         int heartbeat_interval_ms = 41250;
+        std::atomic<bool> heartbeat_acked{ true };
 
-        std::vector<MessageCallback> message_callbacks;
-        std::vector<ReadyCallback> ready_callbacks;
-
-        // LiveKit Objects
+        // LiveKit Objects & Dedicated Join Thread
         std::unique_ptr<VoiceDelegate> delegate;
         std::shared_ptr<livekit::Room> room;
         std::shared_ptr<livekit::AudioSource> audio_source;
         std::shared_ptr<livekit::LocalAudioTrack> audio_track;
+        std::thread voice_connect_thread;
 
         // Audio & State Flags
-        bool is_audio_published = false;
         std::thread audio_thread;
+        std::atomic<bool> is_audio_published{ false };
         std::atomic<bool> is_playing{ false };
+
+        // Thread-Safe Event Listeners
+        std::mutex callback_mutex;
+        std::vector<MessageCallback> message_callbacks;
+        std::vector<ReadyCallback> ready_callbacks;
 
         explicit Impl(std::string t) : token(std::move(t)) {
             livekit::initialize();
@@ -88,16 +96,15 @@ namespace fluxpp {
         }
 
         ~Impl() {
+            should_terminate = true;
             StopAudioPlayback();
+            StopVoiceConnectThread();
 
             if (heartbeat_timer) {
                 heartbeat_timer->cancel();
             }
 
             ioc.stop();
-            if (io_thread.joinable()) {
-                io_thread.join();
-            }
 
             if (room) {
                 room->disconnect();
@@ -114,22 +121,48 @@ namespace fluxpp {
             }
         }
 
+        void StopVoiceConnectThread() {
+            if (voice_connect_thread.joinable()) {
+                voice_connect_thread.join();
+            }
+        }
+
         void StartHeartbeat(int interval_ms) {
             heartbeat_interval_ms = interval_ms;
+            heartbeat_acked = true;
             heartbeat_timer = std::make_unique<asio::steady_timer>(ioc);
             ScheduleHeartbeat();
         }
 
         void ScheduleHeartbeat() {
-            if (!heartbeat_timer) return;
+            if (!heartbeat_timer || should_terminate) return;
 
             heartbeat_timer->expires_after(std::chrono::milliseconds(heartbeat_interval_ms));
             heartbeat_timer->async_wait([this](beast::error_code ec) {
-                if (!ec) {
-                    nlohmann::json heartbeat = { {"op", 1}, {"d", nullptr} };
-                    PostGatewayMessage(heartbeat.dump());
-                    ScheduleHeartbeat();
+                if (ec || should_terminate) return;
+
+                // Step 3: Zombie Connection Check
+                if (!heartbeat_acked.load()) {
+                    std::cerr << "[FluxPP Gateway] Heartbeat ACK missed! Connection is dead. Reconnecting...\n";
+                    if (ws && ws->is_open()) {
+                        beast::error_code close_ec;
+                        ws->next_layer().next_layer().close(close_ec);
+                    }
+                    return;
                 }
+
+                // Heartbeat expects latest sequence 's'
+                heartbeat_acked = false;
+                nlohmann::json heartbeat = { {"op", 1} };
+                if (last_sequence.load() >= 0) {
+                    heartbeat["d"] = last_sequence.load();
+                }
+                else {
+                    heartbeat["d"] = nullptr;
+                }
+
+                PostGatewayMessage(heartbeat.dump());
+                ScheduleHeartbeat();
                 });
         }
 
@@ -154,7 +187,9 @@ namespace fluxpp {
                 asio::buffer(write_queue.front()),
                 [this](beast::error_code ec, std::size_t) {
                     if (ec) {
-                        std::cerr << "[FluxPP Gateway] Write error: " << ec.message() << "\n";
+                        if (!should_terminate) {
+                            std::cerr << "[FluxPP Gateway] Write error: " << ec.message() << "\n";
+                        }
                         return;
                     }
                     write_queue.pop();
@@ -168,7 +203,7 @@ namespace fluxpp {
                 read_buf,
                 [this](beast::error_code ec, std::size_t) {
                     if (ec) {
-                        if (ec != websocket::error::closed) {
+                        if (!should_terminate && ec != websocket::error::closed) {
                             std::cerr << "[FluxPP Gateway] Read error: " << ec.message() << "\n";
                         }
                         return;
@@ -187,34 +222,60 @@ namespace fluxpp {
             try {
                 auto json_event = nlohmann::json::parse(message_str);
 
+                // Track Sequence Number 's'
+                if (json_event.contains("s") && !json_event["s"].is_null()) {
+                    last_sequence = json_event["s"].get<int>();
+                }
+
+                // Handle Gateway Opcodes
+                if (json_event.contains("op")) {
+                    int op = json_event["op"].get<int>();
+
+                    // OP 11: Heartbeat ACK
+                    if (op == 11) {
+                        heartbeat_acked = true;
+                        return;
+                    }
+
+                    // OP 1: Heartbeat Requested by Server
+                    if (op == 1) {
+                        nlohmann::json hb = { {"op", 1}, {"d", (last_sequence.load() >= 0 ? nlohmann::json(last_sequence.load()) : nlohmann::json(nullptr))} };
+                        PostGatewayMessage(hb.dump());
+                        return;
+                    }
+
+                    // OP 9: Invalid Session
+                    if (op == 9) {
+                        std::cerr << "[FluxPP Gateway] Invalid Session (OP 9). Re-identifying...\n";
+                        return;
+                    }
+                }
+
                 if (!json_event.contains("t") || json_event["t"].is_null()) {
                     return;
                 }
 
                 std::string event_type = json_event["t"].get<std::string>();
-
-                std::cout << "[FluxPP Gateway] Event Received: " << event_type << "\n";
-
                 auto& d = json_event["d"];
 
-                if (event_type == "MESSAGE_CREATE") {
-                    std::cout << "[Raw Message JSON] " << d.dump(4) << "\n";
-                }
-
-                // 1. Dispatch READY Event
+                // 1. Dispatch READY Event (Thread-Safe)
                 if (event_type == "READY") {
                     ReadyEvent event;
-                    if (d.contains("session_id")) event.session_id = d["session_id"].get<std::string>();
+                    if (d.contains("session_id")) {
+                        event.session_id = d["session_id"].get<std::string>();
+                        session_id = event.session_id;
+                    }
                     if (d.contains("user")) {
                         event.bot_id = d["user"].value("id", "");
                         event.bot_username = d["user"].value("username", "");
                     }
 
+                    std::lock_guard<std::mutex> lock(callback_mutex);
                     for (const auto& cb : ready_callbacks) {
                         cb(event);
                     }
                 }
-                // 2. Dispatch MESSAGE_CREATE Event
+                // 2. Dispatch MESSAGE_CREATE Event (Thread-Safe)
                 else if (event_type == "MESSAGE_CREATE") {
                     Message msg;
                     msg.id = d.value("id", "");
@@ -227,57 +288,62 @@ namespace fluxpp {
                         msg.author_username = d["author"].value("username", "");
                     }
 
+                    std::lock_guard<std::mutex> lock(callback_mutex);
                     for (const auto& cb : message_callbacks) {
                         cb(msg);
                     }
                 }
-                // 3. Internal Voice Server Handling
-                else if (event_type == "VOICE_SERVER_UPDATE") {
-                    std::cout << "[FluxPP Voice] Processing VOICE_SERVER_UPDATE...\n";
+                // 3. Internal Voice Server Handlingelse if (event_type == "VOICE_SERVER_UPDATE") {
+                std::cout << "[FluxPP Voice] Processing VOICE_SERVER_UPDATE...\n";
 
-                    if (!d.contains("endpoint") || d["endpoint"].is_null() ||
-                        !d.contains("token") || d["token"].is_null()) {
-                        std::cerr << "[FluxPP Voice] Missing endpoint or token in payload.\n";
-                        return;
-                    }
-
-                    std::string raw_endpoint = d["endpoint"].get<std::string>();
-                    std::string voice_token = d["token"].get<std::string>();
-
-                    std::string url = raw_endpoint;
-                    if (url.find("ws://") != 0 && url.find("wss://") != 0) {
-                        url = "wss://" + url;
-                    }
-
-                    livekit::RoomOptions options;
-                    options.auto_subscribe = true;
-                    options.single_peer_connection = false;
-
-                    // Run connection asynchronously using the persistent 'room' object
-                    std::thread([this, url, voice_token, options]() {
-                        try {
-                            std::cout << "[FluxPP Voice] Connecting LiveKit Room to SFU...\n";
-                            room->connect(url, voice_token, options);
-
-                            // Poll to verify internal state transition
-                            int timeout = 50; // 5 seconds
-                            while (room->connectionState() != livekit::ConnectionState::Connected && timeout > 0) {
-                                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                                timeout--;
-                            }
-
-                            if (room->connectionState() == livekit::ConnectionState::Connected) {
-                                std::cout << "[FluxPP Voice] LiveKit Room connected successfully!\n";
-                            }
-                            else {
-                                std::cerr << "[FluxPP Voice] ERROR: LiveKit Room connection timed out internally.\n";
-                            }
-                        }
-                        catch (const std::exception& e) {
-                            std::cerr << "[FluxPP Voice] LiveKit connect exception: " << e.what() << "\n";
-                        }
-                        }).detach();
+                if (!d.contains("endpoint") || d["endpoint"].is_null() ||
+                    !d.contains("token") || d["token"].is_null()) {
+                    std::cerr << "[FluxPP Voice] Missing endpoint or token in payload.\n";
+                    return;
                 }
+
+                std::string raw_endpoint = d["endpoint"].get<std::string>();
+                std::string voice_token = d["token"].get<std::string>();
+
+                std::string url = raw_endpoint;
+                if (url.find("ws://") != 0 && url.find("wss://") != 0) {
+                    url = "wss://" + url;
+                }
+
+                livekit::RoomOptions options;
+                options.auto_subscribe = true;
+                options.single_peer_connection = false;
+
+                StopVoiceConnectThread();
+                voice_connect_thread = std::thread([this, url, voice_token, options]() {
+                    try {
+                        // If already connected to a session, disconnect cleanly first
+                        if (room && room->connectionState() == livekit::ConnectionState::Connected) {
+                            std::cout << "[FluxPP Voice] Disconnecting previous voice session before reconnecting...\n";
+                            room->disconnect();
+                            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        }
+
+                        std::cout << "[FluxPP Voice] Connecting LiveKit Room to SFU...\n";
+                        room->connect(url, voice_token, options);
+
+                        int timeout = 50; // 5 seconds
+                        while (room->connectionState() != livekit::ConnectionState::Connected && timeout > 0 && !should_terminate) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                            timeout--;
+                        }
+
+                        if (room->connectionState() == livekit::ConnectionState::Connected) {
+                            std::cout << "[FluxPP Voice] LiveKit Room connected successfully!\n";
+                        }
+                        else if (!should_terminate) {
+                            std::cerr << "[FluxPP Voice] ERROR: LiveKit Room connection timed out internally.\n";
+                        }
+                    }
+                    catch (const std::exception& e) {
+                        std::cerr << "[FluxPP Voice] LiveKit connect exception: " << e.what() << "\n";
+                    }
+                    });
             }
             catch (const std::exception& e) {
                 std::cerr << "[FluxPP Gateway] Event parse exception: " << e.what() << "\n";
@@ -285,77 +351,95 @@ namespace fluxpp {
         }
     };
 
-    // Public Event Registration Implementations
+    // Public Event Registration Implementations (Thread-Safe)
     void FluxppClient::OnMessageCreate(MessageCallback cb) {
-        impl_->message_callbacks.push_back(cb);
+        std::lock_guard<std::mutex> lock(impl_->callback_mutex);
+        impl_->message_callbacks.push_back(std::move(cb));
     }
 
     void FluxppClient::OnReady(ReadyCallback cb) {
-        impl_->ready_callbacks.push_back(cb);
+        std::lock_guard<std::mutex> lock(impl_->callback_mutex);
+        impl_->ready_callbacks.push_back(std::move(cb));
     }
-
 
     FluxppClient::FluxppClient(const std::string& bot_token)
         : impl_(std::make_unique<Impl>(bot_token)) {
     }
 
-    // Must be defined here where Impl is complete
     FluxppClient::~FluxppClient() = default;
-
     FluxppClient::FluxppClient(FluxppClient&&) noexcept = default;
     FluxppClient& FluxppClient::operator=(FluxppClient&&) noexcept = default;
 
+    // Step 3: Resilient Run Loop with Automated Reconnect & Backoff
     void FluxppClient::Run() {
-        std::cout << "[FluxPP Gateway] Connecting to " << impl_->gateway_host << "...\n";
+        int reconnect_attempts = 0;
 
-        try {
-            tcp::resolver resolver(impl_->ioc);
-            auto const results = resolver.resolve(impl_->gateway_host, "443");
+        while (!impl_->should_terminate) {
+            try {
+                std::cout << "[FluxPP Gateway] Connecting to " << impl_->gateway_host << "...\n";
 
-            impl_->ws = std::make_unique<websocket::stream<asio::ssl::stream<tcp::socket>>>(impl_->ioc, impl_->ssl_ctx);
-            asio::connect(beast::get_lowest_layer(*impl_->ws), results);
+                impl_->ioc.restart();
 
-            SSL_set_tlsext_host_name(impl_->ws->next_layer().native_handle(), impl_->gateway_host.c_str());
-            impl_->ws->next_layer().handshake(asio::ssl::stream_base::client);
+                tcp::resolver resolver(impl_->ioc);
+                auto const results = resolver.resolve(impl_->gateway_host, "443");
 
-            impl_->ws->handshake(impl_->gateway_host, "/?v=1&encoding=json");
-            std::cout << "[FluxPP Gateway] Connected and encrypted.\n";
+                impl_->ws = std::make_unique<websocket::stream<asio::ssl::stream<tcp::socket>>>(impl_->ioc, impl_->ssl_ctx);
+                asio::connect(beast::get_lowest_layer(*impl_->ws), results);
 
-            // Read Hello / initial payload
-            beast::flat_buffer buffer;
-            impl_->ws->read(buffer);
-            std::string hello_str = beast::buffers_to_string(buffer.data());
+                SSL_set_tlsext_host_name(impl_->ws->next_layer().native_handle(), impl_->gateway_host.c_str());
+                impl_->ws->next_layer().handshake(asio::ssl::stream_base::client);
 
-            auto hello_json = nlohmann::json::parse(hello_str);
-            if (hello_json.contains("d") && hello_json["d"].contains("heartbeat_interval")) {
-                int interval = hello_json["d"]["heartbeat_interval"].get<int>();
-                impl_->StartHeartbeat(interval);
-                std::cout << "[FluxPP Gateway] Automated heartbeat active (" << interval << "ms)\n";
+                impl_->ws->handshake(impl_->gateway_host, "/?v=1&encoding=json");
+                std::cout << "[FluxPP Gateway] Connected and encrypted.\n";
+
+                // Reset reconnect counter upon successful handshake
+                reconnect_attempts = 0;
+
+                // Read Hello / Initial Payload
+                beast::flat_buffer buffer;
+                impl_->ws->read(buffer);
+                std::string hello_str = beast::buffers_to_string(buffer.data());
+
+                auto hello_json = nlohmann::json::parse(hello_str);
+                if (hello_json.contains("d") && hello_json["d"].contains("heartbeat_interval")) {
+                    int interval = hello_json["d"]["heartbeat_interval"].get<int>();
+                    impl_->StartHeartbeat(interval);
+                    std::cout << "[FluxPP Gateway] Automated heartbeat active (" << interval << "ms)\n";
+                }
+                else {
+                    impl_->StartHeartbeat(40000);
+                }
+
+                // Send Identify (OP 2)
+                nlohmann::json identify = {
+                    {"op", 2},
+                    {"d", {
+                        {"token", impl_->token},
+                        {"properties", {{"os", "windows"}, {"browser", "fluxpp"}, {"device", "fluxpp"}}}
+                    }}
+                };
+
+                impl_->ws->text(true);
+                impl_->ws->write(asio::buffer(identify.dump()));
+
+                impl_->DoRead();
+
+                // Block thread inside event loop
+                impl_->ioc.run();
             }
-            else {
-                // Default 40s heartbeat fallback
-                impl_->StartHeartbeat(40000);
+            catch (const std::exception& e) {
+                if (!impl_->should_terminate) {
+                    std::cerr << "[FluxPP Gateway] Connection error: " << e.what() << "\n";
+                }
             }
 
-            // Send Identify (OP 2)
-            nlohmann::json identify = {
-                {"op", 2},
-                {"d", {
-                    {"token", impl_->token},
-                    {"properties", {{"os", "windows"}, {"browser", "fluxpp"}, {"device", "fluxpp"}}}
-                }}
-            };
-
-            impl_->ws->text(true);
-            impl_->ws->write(asio::buffer(identify.dump()));
-
-            impl_->DoRead();
-
-            // Block the calling thread right here until bot.Disconnect() calls ioc.stop()
-            impl_->ioc.run();
-        }
-        catch (const std::exception& e) {
-            std::cerr << "[FluxPP Gateway] Connection failed: " << e.what() << "\n";
+            // Automated Exponential Backoff before Reconnecting
+            if (!impl_->should_terminate) {
+                reconnect_attempts++;
+                int delay_sec = std::min(reconnect_attempts * 3, 30);
+                std::cout << "[FluxPP Gateway] Reconnecting in " << delay_sec << " seconds (Attempt " << reconnect_attempts << ")...\n";
+                std::this_thread::sleep_for(std::chrono::seconds(delay_sec));
+            }
         }
     }
 
@@ -364,7 +448,6 @@ namespace fluxpp {
             std::string host = "api.fluxer.app";
             std::string port = "443";
 
-            // Setup a temporary I/O context and SSL stream for the REST request
             asio::io_context ioc;
             asio::ssl::context ctx{ asio::ssl::context::tlsv12_client };
             ctx.set_default_verify_paths();
@@ -378,7 +461,6 @@ namespace fluxpp {
             SSL_set_tlsext_host_name(stream.native_handle(), host.c_str());
             stream.handshake(asio::ssl::stream_base::client);
 
-            // Construct the HTTP request
             http::verb http_method = (method == "POST") ? http::verb::post :
                 (method == "GET") ? http::verb::get :
                 http::verb::patch;
@@ -394,19 +476,15 @@ namespace fluxpp {
                 req.prepare_payload();
             }
 
-            // Send request
             http::write(stream, req);
 
-            // Receive response
             beast::flat_buffer buffer;
             http::response<http::string_body> res;
             http::read(stream, buffer, res);
 
-            // Graceful shutdown (ignoring standard SSL short read errors)
             beast::error_code ec;
             stream.shutdown(ec);
 
-            // Return the JSON body
             return res.body();
         }
         catch (const std::exception& e) {
@@ -420,9 +498,7 @@ namespace fluxpp {
             {"content", content}
         };
 
-        // Fluxer route without /v10 prefix
         std::string target = "/api/channels/" + channel_id + "/messages";
-
         std::string response = HttpsRequest("POST", target, payload.dump());
 
         if (response.empty()) {
@@ -435,7 +511,6 @@ namespace fluxpp {
                 return true;
             }
             else {
-                // Fallback attempt if base route is mounted at root /channels/
                 if (json_res.value("code", "") == "NOT_FOUND") {
                     target = "/channels/" + channel_id + "/messages";
                     response = HttpsRequest("POST", target, payload.dump());
@@ -467,9 +542,8 @@ namespace fluxpp {
             }}
         };
 
-        std::string payload = voice_state.dump();
         std::cout << "[FluxPP Gateway] Sent Voice State Update (OP 4) for Channel: " << channel_id << "\n";
-        impl_->PostGatewayMessage(payload);
+        impl_->PostGatewayMessage(voice_state.dump());
     }
 
     bool FluxppClient::PublishAudioTrack(const std::string& track_name) {
@@ -491,7 +565,6 @@ namespace fluxpp {
             std::cout << "[FluxPP Voice] Creating LocalAudioTrack (" << track_name << ")...\n";
             impl_->audio_track = livekit::LocalAudioTrack::createLocalAudioTrack(track_name, impl_->audio_source);
 
-            // Configure options to explicitly declare source as microphone
             livekit::TrackPublishOptions publish_options{};
             publish_options.source = livekit::TrackSource::SOURCE_MICROPHONE;
 
@@ -530,7 +603,6 @@ namespace fluxpp {
     }
 
     bool FluxppClient::PlayAudioFile(const std::string& file_path) {
-        // 1. Ensure track is published and acknowledged before starting PCM decoder
         if (!impl_->is_audio_published) {
             if (!PublishAudioTrack("bot_microphone")) {
                 std::cerr << "[FluxPP Audio] Aborting playback: Audio track publication failed.\n";
@@ -546,12 +618,14 @@ namespace fluxpp {
                 AudioDecoder decoder;
                 if (!decoder.OpenFile(file_path)) {
                     std::cerr << "[FluxPP Audio] Could not open file for decoding: " << file_path << "\n";
-                    std::cerr << "               Verify file exists at: bin/media/track.mp3\n";
                     impl_->is_playing = false;
                     return;
                 }
 
                 std::cout << "[FluxPP Audio] Streaming PCM audio from: " << file_path << "\n";
+
+                // Fixed 10ms frame pacing for 48kHz mono
+                const auto frame_duration = std::chrono::milliseconds(10);
                 auto next_frame_time = std::chrono::steady_clock::now();
 
                 while (impl_->is_playing) {
@@ -561,9 +635,14 @@ namespace fluxpp {
                         break;
                     }
 
+                    // Guard against pushing frames into a tearing-down session
+                    if (!impl_->is_playing || !IsVoiceConnected()) {
+                        break;
+                    }
+
                     SendPcmFrame(pcm_frame, 48000, 1);
 
-                    next_frame_time += std::chrono::milliseconds(10);
+                    next_frame_time += frame_duration;
                     std::this_thread::sleep_until(next_frame_time);
                 }
             }
@@ -585,7 +664,6 @@ namespace fluxpp {
     }
 
     void FluxppClient::LeaveVoiceChannel(const std::string& guild_id) {
-        // 1. Send OP 4 payload with channel_id set to nullptr (JSON null)
         nlohmann::json leave_payload = {
             {"op", 4},
             {"d", {
@@ -597,11 +675,9 @@ namespace fluxpp {
         };
 
         impl_->PostGatewayMessage(leave_payload.dump());
-
-        // 2. Stop audio playback thread
         impl_->StopAudioPlayback();
+        impl_->StopVoiceConnectThread();
 
-        // 3. Disconnect WebRTC session cleanly
         if (impl_->room && impl_->room->connectionState() == livekit::ConnectionState::Connected) {
             impl_->room->disconnect();
         }
@@ -613,7 +689,9 @@ namespace fluxpp {
     void FluxppClient::Disconnect() {
         std::cout << "[FluxPP] Shutting down client...\n";
 
+        impl_->should_terminate = true;
         impl_->StopAudioPlayback();
+        impl_->StopVoiceConnectThread();
 
         if (impl_->heartbeat_timer) {
             impl_->heartbeat_timer->cancel();
@@ -623,7 +701,6 @@ namespace fluxpp {
             impl_->room->disconnect();
         }
 
-        // Stop Boost.Asio event loop to unblock Run()
         asio::post(impl_->ioc, [this]() {
             if (impl_->ws && impl_->ws->is_open()) {
                 beast::error_code ec;
